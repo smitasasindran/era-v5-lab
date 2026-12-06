@@ -16,11 +16,11 @@ from dataio.loader import DEFAULT_DIR, MAGIC, VERSION
 from dataio.tokenizer import BrahmicTokenizer, REVISION, SHA256, VOCAB_SIZE
 
 
-def write_shard(path, tokens):
+def write_shard(path, tokens, vocab_size=VOCAB_SIZE):
     """One shard: a 256 x int32 header (magic, version, count), then the tokens as uint32."""
     tokens = np.asarray(tokens, dtype=np.int64)
-    if tokens.ndim != 1 or not len(tokens) or (tokens < 0).any() or (tokens >= VOCAB_SIZE).any():
-        raise ValueError("Expected nonempty Brahmic token IDs in [0, 131072)")
+    if tokens.ndim != 1 or not len(tokens) or (tokens < 0).any() or (tokens >= vocab_size).any():
+        raise ValueError(f"Expected nonempty token IDs in [0, {vocab_size})")
     header = np.zeros(256, dtype="<i4")
     header[:3] = [MAGIC, VERSION, len(tokens)]
     with Path(path).open("wb") as f:
