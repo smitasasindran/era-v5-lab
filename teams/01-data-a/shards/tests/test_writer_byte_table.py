@@ -1,7 +1,10 @@
-"""The shard writer's dictionary mode (KE2's #1540: shard_writer.py --dictionary) decoding through the pinned plain byte table.
+"""The shard writer's dictionary mode (KE2's #1540: shard_writer.py --dictionary) decoding through the pinned plain byte table, naming its pins,
+and running the encoder under a timeout.
 
 What it checks: a document is written only when the ids' bytes in the byte table are the normalized text, the encoder's own byte count is
-ours, and (with --rt-check) its flag is 1; the table is the pinned one; the byte table's arguments have no default. The dictionary, byte
+ours, and (with --rt-check) its flag is 1; the table is the pinned one; the shard and part manifests name the four pins (the p1536 tokenizer, the
+dictionary, the encoder binary given, and the header slots hold the dictionary's); the five dictionary arguments have no default; the encoder
+is stopped when the writer returns (exit 0 required), killed when the part fails, and killed when it does not answer within --encoder-timeout. The dictionary, byte
 table and encoder are the stand-ins of dictionary_stand_in.py (the real ones are not public yet; the encoder is a program that runs the fake
 encoder, so these tests are skipped on Windows); the streamed part is laid out as test_streaming_provenance.py lays it out.
 
@@ -53,7 +56,7 @@ GOOD = [doc("g1", " w1 w2 w5"), doc("g2", "<EMAIL> w3 <PHONE>"), doc("g3", "The 
 
 def argv(dic, work, cfg, out, *, rt_check=False, drop=(), extra=()):
     words = ["--input", str(work / "01-f2" / "train" / PART), "--manifest", str(cfg.parent.parent / "pipeline_manifest.json"),
-             "--dictionary", str(dic.package), "--encoder", str(dic.program), "--threads", "2",
+             "--dictionary", str(dic.package), "--encoder", str(dic.program), "--threads", "2", "--encoder-timeout", "60",
              "--byte-table", str(dic.byte_table), "--byte-table-sha256", dic.pin,
              "--vocab-size", str(len(dic.rows)), "--eos-id", str(dic.eos_id), "--tokenizer-sha256", dic.dictionary_sha256,
              "--special-start", str(dic.eos_id), "--special-end", str(dic.eos_id + 1),
@@ -167,13 +170,96 @@ def test_a_table_of_another_dictionary_is_refused(tmp_path, cfg, dic):
         sw.main(args)
 
 
-@pytest.mark.parametrize("drop, message", [("--byte-table", "needs --byte-table too"), ("--byte-table-sha256", "needs --byte-table-sha256 too")])
-def test_the_byte_table_arguments_have_no_default(tmp_path, cfg, dic, drop, message):
+@pytest.mark.parametrize("drop, message", [("--encoder", "needs --encoder too"), ("--threads", "needs --threads too"), ("--encoder-timeout", "needs --encoder-timeout too"),
+                                           ("--byte-table", "needs --byte-table too"), ("--byte-table-sha256", "needs --byte-table-sha256 too")])
+def test_the_dictionary_arguments_have_no_default(tmp_path, cfg, dic, drop, message, monkeypatch):
+    monkeypatch.setenv("SUPERTOK_ENC", str(dic.program))   # the old fallback: not read any more
     with pytest.raises(SystemExit, match=message):
         sw.main(argv(dic, part(tmp_path, cfg), cfg, tmp_path / "out", drop=[drop]))
 
 
 def test_a_tokenizer_json_takes_no_byte_table(tmp_path, cfg, dic):
-    args = argv(dic, part(tmp_path, cfg), cfg, tmp_path / "out", drop=["--dictionary", "--encoder", "--threads"], extra=["--tokenizer", str(dic.package / "tokenizer_p1536.json")])
+    args = argv(dic, part(tmp_path, cfg), cfg, tmp_path / "out", drop=["--dictionary", "--encoder", "--threads", "--encoder-timeout"], extra=["--tokenizer", str(dic.package / "tokenizer_p1536.json")])
     with pytest.raises(SystemExit, match="belong to --dictionary"):
         sw.main(args)
+
+
+# --- the pins in the manifests -----------------------------------------------------------------------------------------------------
+def test_the_shard_and_part_manifests_name_the_four_pins(tmp_path, cfg, dic):
+    import hashlib
+    out = tmp_path / "out"
+    (m,) = sw.main(argv(dic, part(tmp_path, cfg), cfg, out))
+    p1536 = hashlib.sha256((dic.package / "tokenizer_p1536.json").read_bytes()).hexdigest()
+    encoder = hashlib.sha256(dic.program.read_bytes()).hexdigest()
+    part_manifest = json.loads((out / "parts" / "train" / "pk-a" / "part-00000.parquet.json").read_text(encoding="utf-8"))
+    for named in (m, part_manifest):
+        assert (named["tokenizer_sha256"], named["dictionary_sha256"], named["encoder_sha256"]) == (p1536, dic.dictionary_sha256, encoder)
+    assert p1536 != dic.dictionary_sha256
+    header = np.fromfile(out / m["payload_uri"], dtype="<i4", count=256)
+    assert bytes(header[3:11].tobytes()).hex() == dic.dictionary_sha256   # header slots 3-10: the dictionary's
+
+
+def test_the_encoder_recorded_is_the_file_given_not_one_found_on_the_path(tmp_path, cfg, dic, monkeypatch):
+    import hashlib
+    other = tmp_path / "bin" / "supertok_enc"
+    other.parent.mkdir()
+    other.write_text(dic.program.read_text(encoding="utf-8") + "\n# another build\n", encoding="utf-8")
+    other.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{other.parent}{os.pathsep}{os.environ['PATH']}")
+    out = tmp_path / "out"
+    (m,) = sw.main(argv(dic, part(tmp_path, cfg), cfg, out))
+    assert m["encoder_sha256"] == hashlib.sha256(dic.program.read_bytes()).hexdigest() != hashlib.sha256(other.read_bytes()).hexdigest()
+
+
+# --- the encoder's life ------------------------------------------------------------------------------------------------------------
+def opened(monkeypatch):
+    """The UnitTokenizers the writer starts."""
+    import tokenize_stage as ts
+    seen = []
+    real = ts.UnitTokenizer
+    monkeypatch.setattr(sw, "UnitTokenizer", lambda *a, **k: seen.append(real(*a, **k)) or seen[-1])
+    return seen
+
+
+def test_the_encoder_is_stopped_when_the_writer_returns_and_must_have_exited_0(tmp_path, cfg, dic, monkeypatch):
+    seen = opened(monkeypatch)
+    sw.main(argv(dic, part(tmp_path, cfg), cfg, tmp_path / "out"))
+    assert seen[0].p.returncode == 0 and seen[0].timeout == 60
+
+
+def test_an_encoder_that_exits_non_zero_at_the_end_fails_the_part(tmp_path, cfg, dic, monkeypatch):
+    monkeypatch.setenv("FAKE_ENC", json.dumps({"exit_at_end": 3}))
+    with pytest.raises(RuntimeError, match="exit 3"):
+        sw.main(argv(dic, part(tmp_path, cfg), cfg, tmp_path / "out"))
+
+
+def test_a_part_with_nothing_to_write_stops_the_encoder_too(tmp_path, cfg, dic, monkeypatch):
+    seen = opened(monkeypatch)
+    with pytest.raises(sw.NoShard):
+        sw.main(argv(dic, part(tmp_path, cfg, [doc("blank", "")]), cfg, tmp_path / "out"))
+    assert seen[0].p.returncode == 0
+
+
+def test_a_part_that_fails_kills_the_encoder_at_once(tmp_path, cfg, dic, monkeypatch):
+    """The encoder hangs when its input ends: a writer that waited for it would wait the whole timeout; this one kills it."""
+    import time
+    monkeypatch.setenv("FAKE_ENC", json.dumps({"hang_at_end": True}))
+    seen = opened(monkeypatch)
+    docs = [doc("a", " w1 w2 w3"), doc("b", " w4 w5 w6"), doc("c", " w7 w8 w9")]   # 4 tokens each with the EOS: two do not fit in a shard of 6
+    args = argv(dic, part(tmp_path, cfg, docs), cfg, tmp_path / "out", extra=["--tokens", "6", "--max-shards", "1"])   # so the part needs 2 shards: refused after encoding
+    started = time.time()
+    with pytest.raises(SystemExit, match="needs more than --max-shards 1"):
+        sw.main(args)
+    assert time.time() - started < 30 and seen and seen[0].p.poll() is not None
+
+
+def test_an_encoder_that_does_not_answer_a_batch_is_killed_within_the_timeout(tmp_path, cfg, dic, monkeypatch):
+    import time
+    monkeypatch.setenv("FAKE_ENC", json.dumps({"hang_on": "HANG"}))
+    seen = opened(monkeypatch)
+    args = argv(dic, part(tmp_path, cfg, [doc("a", " w1"), doc("h", " w2 HANG")]), cfg, tmp_path / "out")
+    args[args.index("--encoder-timeout") + 1] = "2"
+    started = time.time()
+    with pytest.raises(RuntimeError, match="no complete reply within 2.0 s .*killed"):
+        sw.main(args)
+    assert time.time() - started < 30 and seen[0].p.poll() is not None

@@ -45,7 +45,7 @@ def test_manifest_pins_every_file(tmp_path, d):
 
 
 def test_eos_specials_forced(d):
-    with UnitTokenizer(d, threads=2, binary=ENC) as tk:
+    with UnitTokenizer(d, threads=2, binary=ENC, timeout=600) as tk:
         docs = tk.encode_batch(TEXTS)
     assert len(docs) == len(TEXTS)
     forced_lo = d.vocab_size - 12
@@ -62,22 +62,22 @@ def test_eos_specials_forced(d):
 
 
 def test_batching_does_not_change_ids(d):
-    with UnitTokenizer(d, threads=3, binary=ENC, max_batch_bytes=40) as tk:       # forces many small batches
+    with UnitTokenizer(d, threads=3, binary=ENC, timeout=600, max_batch_bytes=40) as tk:       # forces many small batches
         a = tk.encode_batch(TEXTS * 3)
-    with UnitTokenizer(d, threads=1, binary=ENC) as tk:
+    with UnitTokenizer(d, threads=1, binary=ENC, timeout=600) as tk:
         b = tk.encode_batch(TEXTS * 3)
     assert all(np.array_equal(x.ids, y.ids) and x.n_bytes_nfc == y.n_bytes_nfc for x, y in zip(a, b))
 
 
 def test_rows_decode_to_the_nfc_text(d):
-    with UnitTokenizer(d, threads=2, binary=ENC) as tk:
+    with UnitTokenizer(d, threads=2, binary=ENC, timeout=600) as tk:
         for t, dc in zip(TEXTS, tk.encode_batch(TEXTS)):
             assert tk.roundtrip_ok(dc.ids[:-1], t), t
             assert len(tk.decode(dc.ids[:-1])) == dc.n_bytes_nfc
 
 
 def test_no_eos_mode(d):
-    with UnitTokenizer(d, threads=1, binary=ENC, eos=False) as tk:
+    with UnitTokenizer(d, threads=1, binary=ENC, timeout=600, eos=False) as tk:
         dc = tk.encode_batch(["abc def"])[0]
     assert dc.ids[-1] != d.eos_id
 
@@ -90,10 +90,10 @@ def test_bad_line_exits_loudly(d):
 
 def test_encoder_v2_checks_the_round_trip_itself(d):
     """Encoder v2 (rt_check): same ids as without the check, every document flagged ok; skipped when the binary is v1 (it answers with the v1 magic)."""
-    with UnitTokenizer(d, threads=2, binary=ENC) as plain:
+    with UnitTokenizer(d, threads=2, binary=ENC, timeout=600) as plain:
         want = [dc.ids.tolist() for dc in plain.encode_batch(TEXTS)]
     try:
-        tk = UnitTokenizer(d, threads=2, binary=ENC, rt_check=True)
+        tk = UnitTokenizer(d, threads=2, binary=ENC, timeout=600, rt_check=True)
     except Exception:
         pytest.skip("the encoder binary is v1 (no round-trip check)")
     with tk:

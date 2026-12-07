@@ -2,7 +2,6 @@
 
   python -m pytest teams/01-data-a/shards/tests/test_byte_table.py -q
 """
-import argparse
 import sys
 from pathlib import Path
 
@@ -143,23 +142,3 @@ def test_the_flag_is_only_asked_when_it_is_given(dic):
     ids = [dic.rows.index(b" w1")]
     assert bt.roundtrip_problem(t, ids, b" w1", None, None) is None
     assert bt.roundtrip_problem(t, ids, b" w1", None, False) is not None
-
-
-# --- the arguments ----------------------------------------------------------------------------------------------------------------
-def args(**kw):
-    return argparse.Namespace(**{"dictionary": None, "byte_table": None, "byte_table_sha256": None, **kw})
-
-
-def test_a_dictionary_needs_both_arguments_and_a_tokenizer_takes_neither():
-    assert bt.arguments_problem(args()) is None
-    assert bt.arguments_problem(args(dictionary=Path("d"), byte_table=Path("t"), byte_table_sha256="0" * 64)) is None
-    assert "needs --byte-table, --byte-table-sha256 too" in bt.arguments_problem(args(dictionary=Path("d")))
-    assert "needs --byte-table-sha256 too" in bt.arguments_problem(args(dictionary=Path("d"), byte_table=Path("t")))
-    assert "belong to --dictionary" in bt.arguments_problem(args(byte_table=Path("t")))
-
-
-def test_the_words_are_what_the_arguments_read_back():
-    ap = argparse.ArgumentParser()
-    bt.add_arguments(ap)
-    a = ap.parse_args(bt.argv(args(byte_table=Path("t"), byte_table_sha256="0" * 64)))
-    assert a.byte_table == Path("t") and a.byte_table_sha256 == "0" * 64

@@ -33,4 +33,4 @@ GOT=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['dictionary
 chmod -R a+rX "$D"; rm -rf "$DEST/dl"
 echo "top1m ready: dictionary_sha256 $GOT, encoder $ENC_SHA256, dir $D"
 # The stage then runs, per part (stream_v1 stage command, KE2 branch):
-#   shard_writer.py ... --dictionary $D --encoder $DEST/supertok_enc --threads <vCPU> --vocab-size 1287967 --eos-id 130822 --tokenizer-sha256 $DICTIONARY_SHA256 --special-start 130725 --special-end 131072 --forced-rows 12 --forced-start 1131072 --forced-placeholders $D/MANIFEST.json --rt-check
+#   shard_writer.py ... --dictionary $D --encoder $DEST/supertok_enc --threads <vCPU> --encoder-timeout <seconds> --byte-table <byte table folder> --byte-table-sha256 <its pin> --vocab-size 1287967 --eos-id 130822 --tokenizer-sha256 $DICTIONARY_SHA256 --special-start 130725 --special-end 131072 --forced-rows 12 --forced-start 1131072 --forced-placeholders $D/MANIFEST.json --rt-check

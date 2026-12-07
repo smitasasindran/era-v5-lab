@@ -86,6 +86,7 @@ from tokenizers import Tokenizer
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "pipeline"))
 import byte_table  # noqa: E402  (top-1M dictionary mode: the pinned plain byte table the ids are decoded with)
+import dictionary_args  # noqa: E402  (top-1M dictionary mode: --encoder --threads --encoder-timeout --byte-table --byte-table-sha256, none with a default)
 from tokenize_stage import Dictionary, DictionaryError, UnitTokenizer  # noqa: E402  (top-1M dictionary mode)
 
 REPO = Path(__file__).resolve().parents[3]
@@ -161,14 +162,31 @@ def pack_family(pack_id):
 
 
 def main(argv=None):
+    """Write one part (see the module text): its manifests. In dictionary mode the encoder it started is stopped here: at the end it must have
+    exited 0 (and within --encoder-timeout, else it is killed and that is an error); when the part fails it is killed at once, not waited for."""
+    started = []
+    try:
+        manifests = write_part(argv, started)
+    except NoShard:
+        for tk in started:
+            tk.close()
+        raise
+    except BaseException:
+        for tk in started:
+            tk.abort()
+        raise
+    for tk in started:
+        tk.close()
+    return manifests
+
+
+def write_part(argv, started):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--input", type=Path, required=True, help="a part of the pipeline's final folder: <run>/final/<split>/<pack>/<part>.parquet")
     ap.add_argument("--manifest", type=Path, required=True, help="the run's pipeline_manifest.json")
     ap.add_argument("--tokenizer", type=Path, help="the tokenizer.json (production p1536: G3's frozen file); exactly one of --tokenizer and --dictionary")
     ap.add_argument("--dictionary", type=Path, help="top-1M dictionary directory (MANIFEST.json, tokenizer_p1536.json, tables/); --tokenizer-sha256 is then its dictionary_sha256; ids = dictionary order, the EOS is appended here")
-    ap.add_argument("--encoder", type=Path, help="supertok_enc binary (dictionary mode; default $SUPERTOK_ENC or supertok_enc on PATH)")
-    ap.add_argument("--threads", type=int, default=8, help="encoder threads (dictionary mode)")
-    byte_table.add_arguments(ap)
+    dictionary_args.add_arguments(ap)
     ap.add_argument("--no-f2", action="store_true", help="streaming mode: F2 (the benchmark check) was not run, by decision; --input is the clean job's output folder and the part manifest records F2 as not run")
     ap.add_argument("--rt-check", action="store_true", help="dictionary mode, encoder v2: the Rust encoder checks the decode round trip (row bytes = normalised text) itself; needs the v2 binary")
     add_spec_arguments(ap)
@@ -219,7 +237,7 @@ def main(argv=None):
     spec = spec_from_args(a)
     if bool(a.tokenizer) == bool(a.dictionary):
         sys.exit("shard_writer: give exactly one of --tokenizer and --dictionary")
-    problem = byte_table.arguments_problem(a)
+    problem = dictionary_args.arguments_problem(a)
     if problem:
         sys.exit(f"shard_writer: {problem}")
     tk, enc_sha, base_sha, table = None, None, None, None
@@ -239,8 +257,9 @@ def main(argv=None):
         tok = Tokenizer.from_file(str(dic.tokenizer_path))   # the p1536 file inside the dictionary: its normalizer and its specials
         tok_sha, specials = dic.sha, special_ids(tok, spec)
         base_sha = sha(dic.tokenizer_path)   # the p1536 file inside the dictionary: the manifest's tokenizer_sha256 (a pin of its own); tok_sha is the dictionary's (header slots 3-10)
-        tk = UnitTokenizer(dic, threads=a.threads, binary=a.encoder, rt_check=a.rt_check)
-        enc_sha = sha(Path(shutil.which(tk.binary) or tk.binary))   # the encoder binary that makes the ids, recorded in the part manifest
+        tk = UnitTokenizer(dic, threads=a.threads, binary=a.encoder, timeout=a.encoder_timeout, rt_check=a.rt_check)
+        started.append(tk)
+        enc_sha = sha(a.encoder)   # the encoder binary that makes the ids, recorded in the part and shard manifests
     else:
         tok, tok_sha, specials = load_tokenizer(a.tokenizer, spec, a.any_tokenizer)
         base_sha = tok_sha

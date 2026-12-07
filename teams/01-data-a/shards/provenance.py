@@ -539,7 +539,7 @@ def part_manifest(info, tokenizer_sha256, cleaning_pipeline_sha256, minhash=None
             "tokenizer_sha256": tokenizer_sha256, "cleaning_pipeline_sha256": cleaning_pipeline_sha256,
             "deferred": dict(info["deferred"]), "minhash": minhash or {"files": {}},
             "drop_list": {"sha256": "", "status": DEFERRED}}
-    if dictionary_sha256 is not None:  # dictionary mode: the dictionary and the encoder binary that made the ids (tokenizer_sha256 is then the dictionary's too)
+    if dictionary_sha256 is not None:  # dictionary mode: the dictionary and the encoder binary that made the ids (tokenizer_sha256 stays the p1536 file's: the four pins of #1540)
         out["dictionary_sha256"], out["encoder_sha256"] = dictionary_sha256, encoder_sha256
     return out
 

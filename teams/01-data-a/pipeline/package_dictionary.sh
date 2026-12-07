@@ -28,7 +28,7 @@ sha256sum "$W/golden_ids.bin" | cut -d' ' -f1 > "$W/$NAME/golden/golden_ids.sha2
 import sys; sys.path.insert(0, "$HERE")
 from tokenize_stage import Dictionary, UnitTokenizer
 d = Dictionary("$W/$NAME"); print("verified", d.version, "V", d.vocab_size, "EOS", d.eos_id, "dictionary_sha256", d.sha)
-with UnitTokenizer(d, threads=2, binary="$ENCODER") as tk: print("golden selfcheck passed")
+with UnitTokenizer(d, threads=2, binary="$ENCODER", timeout=600) as tk: print("golden selfcheck passed")
 PYEOF
 ARCH=$OUT/$NAME.tar.gz
 tar --sort=name --mtime='2026-12-03 00:00:00Z' --owner=0 --group=0 --numeric-owner -C "$W" -cf - "$NAME" | { command -v pigz >/dev/null && pigz -9 -n -c || gzip -9 -n -c; } > "$ARCH"

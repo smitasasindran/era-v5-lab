@@ -9,7 +9,7 @@ tokenizer.json (one id per string) cannot decode what the encoder writes, and th
 itself. The shard writer and the verifier decode through this table, a different file from the encoder's tables, and so can catch an
 encoder that is wrong about itself (G1's review of #1536; TSAI and Vijay, 7 Dec).
 
-Nothing here is a stage value: the pin and the number of rows are the caller's. The format is KE2's (#1510 export_byte_table.py):
+Nothing here is a stage value: the pin and the number of rows are the caller's (the arguments that carry them: dictionary_args.py). The format is KE2's (#1510 export_byte_table.py):
   byte_table_lengths.u8   V bytes, the length of each row (1 to 32)
   byte_table_bytes.bin    the rows back to back
   byte_table_offsets.u32  V + 1 little-endian uint32, the running sum of the lengths
@@ -26,7 +26,6 @@ import numpy as np
 TABLE_FILES = ("byte_table_lengths.u8", "byte_table_bytes.bin", "byte_table_offsets.u32")
 TABLE_RECORD = "byte_table.sha256"
 SHA = re.compile(r"[0-9a-f]{64}")
-ARGUMENTS = {"byte_table": "--byte-table", "byte_table_sha256": "--byte-table-sha256"}
 
 
 class ByteTableError(Exception):
@@ -121,23 +120,3 @@ def roundtrip_problem(table, ids, text_bytes, n_bytes_nfc=None, flag=None):
     if table.decode(ids) != text_bytes:
         return "the bytes of its ids in the byte table are not the normalized text"
     return None
-
-
-def add_arguments(ap):
-    """The byte table's two arguments (the writer, run_shards.py and the verifier read the same). Required with --dictionary, no default."""
-    ap.add_argument("--byte-table", type=Path, default=None, help="dictionary mode: the folder of the plain byte table (its three files and byte_table.sha256)")
-    ap.add_argument("--byte-table-sha256", default=None, help="dictionary mode: the sha256 of that folder's byte_table.sha256 (the one value that pins the table)")
-
-
-def arguments_problem(a):
-    """Why the byte table's arguments do not go with the mode (--dictionary needs both, --tokenizer takes neither), or None."""
-    given = [ARGUMENTS[k] for k in ARGUMENTS if getattr(a, k) is not None]
-    if getattr(a, "dictionary", None) is None:
-        return f"{', '.join(given)} belong to --dictionary" if given else None
-    missing = [ARGUMENTS[k] for k in ARGUMENTS if getattr(a, k) is None]
-    return f"--dictionary needs {', '.join(missing)} too (no argument has a default)" if missing else None
-
-
-def argv(a):
-    """The command-line words of the two arguments, for a script that starts the writer."""
-    return ["--byte-table", str(a.byte_table), "--byte-table-sha256", a.byte_table_sha256]

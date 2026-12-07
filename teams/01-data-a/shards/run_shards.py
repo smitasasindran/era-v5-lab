@@ -104,6 +104,7 @@ sys.path.insert(0, str(HERE))
 import pack_table  # noqa: E402
 sys.path.insert(0, str(HERE.parent / "pipeline"))
 import byte_table  # noqa: E402
+import dictionary_args  # noqa: E402
 import provenance  # noqa: E402
 import shard_writer  # noqa: E402
 import verify_shards  # noqa: E402
@@ -143,7 +144,14 @@ def settings_of(a):
             "special_end": a.spec.special_end, "forced_rows": a.spec.forced_rows, "forced_start": a.spec.forced_start,
             "forced_placeholders_sha256": verify_shards.forced_placeholders_sha256(a.spec),
             # R5: the .bin header slots that hold the tokenizer's sha256; a summary without it was written before R5 and is refused
-            "header_sha256_slots": [verify_shards.SHA_SLOTS.start, verify_shards.SHA_SLOTS.stop - 1]}
+            "header_sha256_slots": [verify_shards.SHA_SLOTS.start, verify_shards.SHA_SLOTS.stop - 1],
+            # dictionary mode, the four pins of #1540 (TSAI, 7 Dec): tokenizer_sha256 above is the p1536 file's; the dictionary (header slots 3-10), the
+            # encoder binary that made the ids and the byte table they were decoded with are named apart; threads and the timeout change no id
+            **({"dictionary_sha256": a.spec.tokenizer_sha256, "encoder_sha256": shard_writer.sha(a.encoder), "byte_table_sha256": a.byte_table_sha256,
+                "threads": a.threads, "encoder_timeout": a.encoder_timeout} if a.dictionary else {})}
+
+
+NOT_COMPARED = ("threads", "encoder_timeout")  # recorded as what the run used, but a rerun with another value is the same run: they change no id
 
 
 # What a summary written before a setting existed was made with: train parts only, and every held-out doc
@@ -262,7 +270,7 @@ def child_context():
 def write_one(path, a, row, index):
     """Run shard_writer on one part, its first shard numbered index, in a process of its own (in this one with
     a.in_process). Returns ([manifest, ...], None, peak MiB), (NoShard, None, peak MiB) or (None, why it stopped, peak MiB)."""
-    argv = ["--input", str(path), "--manifest", str(a.manifest), *(["--dictionary", str(a.dictionary), "--threads", str(a.threads)] + (["--encoder", str(a.encoder)] if a.encoder else []) + (["--rt-check"] if a.rt_check else []) + byte_table.argv(a) if a.dictionary else ["--tokenizer", str(a.tokenizer)]), *(["--no-f2"] if a.no_f2 else []), "--out", str(a.out),
+    argv = ["--input", str(path), "--manifest", str(a.manifest), *(["--dictionary", str(a.dictionary), *dictionary_args.argv(a), *(["--rt-check"] if a.rt_check else [])] if a.dictionary else ["--tokenizer", str(a.tokenizer)]), *(["--no-f2"] if a.no_f2 else []), "--out", str(a.out),
             "--language", row["language"], "--script", row["script"], "--domain", row["domain"], "--lane", row["lane"],
             "--index", str(index), *(["--max-shards", str(a.max_shards)] if a.max_shards else []), *verify_shards.spec_argv(a.spec)]
     if "license" in row:  # a table with licences (pack_table.LICENCE): both go into the manifest
@@ -325,10 +333,10 @@ def verify_written(a, summary):
         return []
     if a.provenance == "streaming":  # no run manifest: the parts are under --input, and F2's set is the pinned one
         problems, _ = verify_shards.verify(a.out, None, a.tokenizer, a.pack_table, summary, spec=a.spec,
-                                           final=a.input, f2_set="" if a.no_f2 else provenance.f2_pin(), dictionary=a.dictionary, encoder=a.encoder, threads=a.threads,
+                                           final=a.input, f2_set="" if a.no_f2 else provenance.f2_pin(), dictionary=a.dictionary, encoder=a.encoder, threads=a.threads, encoder_timeout=a.encoder_timeout,
                                            byte_table_folder=a.byte_table, byte_table_sha256=a.byte_table_sha256)
     else:
-        problems, _ = verify_shards.verify(a.out, a.manifest, a.tokenizer, a.pack_table, summary, spec=a.spec, dictionary=a.dictionary, encoder=a.encoder, threads=a.threads,
+        problems, _ = verify_shards.verify(a.out, a.manifest, a.tokenizer, a.pack_table, summary, spec=a.spec, dictionary=a.dictionary, encoder=a.encoder, threads=a.threads, encoder_timeout=a.encoder_timeout,
                                            byte_table_folder=a.byte_table, byte_table_sha256=a.byte_table_sha256)
     by_part = {}
     for problem in problems:
@@ -353,9 +361,7 @@ def main(argv=None):
     ap.add_argument("--manifest", type=Path, required=True, help="the run's pipeline_manifest.json")
     ap.add_argument("--tokenizer", type=Path, help="the tokenizer.json (production p1536: G3's frozen file); exactly one of --tokenizer and --dictionary")
     ap.add_argument("--dictionary", type=Path, help="top-1M dictionary directory; --tokenizer-sha256 is then its dictionary_sha256")
-    ap.add_argument("--encoder", type=Path, help="supertok_enc binary (dictionary mode)")
-    ap.add_argument("--threads", type=int, default=8, help="encoder threads per writer process (dictionary mode)")
-    byte_table.add_arguments(ap)
+    dictionary_args.add_arguments(ap)
     ap.add_argument("--no-f2", action="store_true", help="streaming mode: F2 was not run, by decision; --input is the clean job's output folder")
     ap.add_argument("--rt-check", action="store_true", help="dictionary mode, encoder v2: the Rust encoder checks the decode round trip itself (needs the v2 binary)")
     verify_shards.add_spec_arguments(ap)
@@ -387,7 +393,7 @@ def main(argv=None):
     a.spec = verify_shards.spec_from_args(a)
     if bool(a.tokenizer) == bool(a.dictionary):
         sys.exit("run_shards: give exactly one of --tokenizer and --dictionary")
-    problem = byte_table.arguments_problem(a)
+    problem = dictionary_args.arguments_problem(a)
     if problem:
         sys.exit(f"run_shards: {problem}. Nothing was written")
     if a.dictionary:   # a wrong pin or a changed table fails here, once, not in every part
@@ -426,7 +432,8 @@ def main(argv=None):
         if "header_sha256_slots" not in summary.get("settings", {}):
             sys.exit(f"run_shards: {summary_path} was written before R5: its shards have no tokenizer sha256 in the .bin header, "
                      "and these would. Nothing was written; use a new --out")
-        if {**{k: settings[k] for k in SPEC_SETTINGS}, **OLD_SETTINGS, **summary.get("settings", settings)} != settings:
+        compared = lambda d: {k: v for k, v in d.items() if k not in NOT_COMPARED}  # noqa: E731
+        if compared({**{k: settings[k] for k in SPEC_SETTINGS}, **OLD_SETTINGS, **summary.get("settings", settings)}) != compared(settings):
             sys.exit(f"run_shards: {summary_path} was made with {summary['settings']}, this run has {settings}. Nothing was "
                      "written; use a new --out")
     else:

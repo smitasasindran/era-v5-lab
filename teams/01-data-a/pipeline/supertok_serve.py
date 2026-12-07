@@ -18,10 +18,13 @@ check     True when the command ends with `check`: the reply then has a round-tr
 field, eos_id and check are required and must agree with the command (a mismatch is refused before the worker starts): nothing here
 has a default for a stage value (TSAI, 6 Dec). binary: the encoder's file, for its sha256 (`sha256`, None without it). error: the
 exception class raised (default ServeError), so a caller can keep its own.
-Three guards KE2's UnitTokenizer had, each off unless the caller gives it: vocab_size (an id at or above it is an error: the encoder
+Four guards, each off unless the caller gives it: timeout (below), vocab_size (an id at or above it is an error: the encoder
 must stay inside the dictionary), max_batch_bytes (a batch of texts is cut into batches of at most that many UTF-8 bytes of text, a
 document never split, so one call cannot send the worker an unbounded batch), and log_path (the worker's stderr goes to that file and is
 kept; otherwise to a temporary file that goes away).
+timeout: seconds. A batch (sent, encoded and read back) that is not complete within it, and a worker that has not stopped that long after the
+end of its input, are errors, and the worker is killed: an encoder that hangs cannot hold a run forever (TSAI and Vijay's review of #1536).
+The value is the caller's (a batch of max_batch_bytes needs more time than a small one); None: no bound.
 
 The protocol (#1510's main.rs): stdin, one JSON object per document, a batch ended by an empty line; end of input ends the worker (exit 0).
 stdout, per batch, little endian: magic u32 (0x53544b31, or 0x53544b32 with `check`), n_docs u32, per document n_tokens u32, n_bytes_nfc
@@ -35,6 +38,7 @@ import shlex
 import struct
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 from typing import NamedTuple, Optional
 
@@ -82,7 +86,7 @@ def command_problem(words, field, eos_id, check):
 class ServeWorker:
     """`supertok_enc serve` as a long-lived worker: the tables load once, then batches go over its stdin and stdout (see the module text)."""
 
-    def __init__(self, command, *, field, eos_id, check, binary=None, env=None, error=ServeError, vocab_size=None, max_batch_bytes=None, log_path=None):
+    def __init__(self, command, *, field, eos_id, check, binary=None, env=None, error=ServeError, vocab_size=None, max_batch_bytes=None, log_path=None, timeout=None):
         self.error = error
         words = shlex.split(command) if isinstance(command, str) else [str(w) for w in command]
         if not isinstance(field, str) or not field:
@@ -94,10 +98,13 @@ class ServeWorker:
         for name, value in (("vocab_size", vocab_size), ("max_batch_bytes", max_batch_bytes)):
             if value is not None and (not isinstance(value, int) or isinstance(value, bool) or value < 1):
                 raise error(f"{name} {value!r} is not a whole number of 1 or more (None: no limit)")
+        if timeout is not None and (not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not timeout > 0):
+            raise error(f"timeout {timeout!r} is not a number of seconds above 0 (None: no limit)")
         problem = command_problem(words, field, eos_id, check)
         if problem:
             raise error(problem)
-        self.vocab_size, self.max_batch_bytes, self.log_path = vocab_size, max_batch_bytes, log_path
+        self.vocab_size, self.max_batch_bytes, self.log_path, self.timeout = vocab_size, max_batch_bytes, log_path, timeout
+        self._hung = False  # the watchdog killed the worker: its death is then "no reply in time", not an exit status
         self.command, self.field, self.eos_id, self.check = words, field, eos_id, check
         self.binary = Path(binary) if binary is not None else None
         self.sha256 = sha256_file(self.binary) if self.binary is not None else None
@@ -112,6 +119,8 @@ class ServeWorker:
     def _died(self, doing):
         self._reported = True
         code = self.proc.wait()
+        if self._hung:
+            return self.error(f"the encoder gave no complete reply within {self.timeout} s while {doing}; it was killed")
         self._err.seek(0)
         tail = self._err.read()[-400:].decode("utf-8", "replace").strip()
         return self.error(f"the encoder stopped (exit {code}: {EXIT_MEANING.get(code, 'unknown')}) while {doing}" + (f": {tail}" if tail else "")
@@ -136,7 +145,26 @@ class ServeWorker:
             size += n
         return out + self._one_batch(cur) if cur else out
 
+    def _hang(self, finished):
+        if finished.is_set():  # the batch was complete just before the timer fired: a healthy worker stays
+            return
+        self._hung = True
+        self.proc.kill()  # the blocked read or write now ends, and _died says why
+
     def _one_batch(self, texts):
+        finished, watchdog = threading.Event(), None
+        if self.timeout is not None:  # from the first byte sent to the last byte read
+            watchdog = threading.Timer(self.timeout, self._hang, (finished,))
+            watchdog.daemon = True
+            watchdog.start()
+        try:
+            return self._exchange(texts)
+        finally:
+            finished.set()
+            if watchdog is not None:
+                watchdog.cancel()
+
+    def _exchange(self, texts):
         lines = b"".join(json.dumps({self.field: t}, ensure_ascii=False).encode("utf-8") + b"\n" for t in texts) + b"\n"
         try:
             self.proc.stdin.write(lines)
@@ -168,7 +196,9 @@ class ServeWorker:
 
     def close(self, timeout=None):
         """End the worker (EOF on its stdin) and check it exited 0, unless its death was already raised. timeout: seconds to wait for it
-        to stop (None: as long as it takes); a worker still running then is killed and the error says so."""
+        to stop (default: the worker's own timeout; None there too: as long as it takes); a worker still running then is killed and the
+        error says so."""
+        timeout = self.timeout if timeout is None else timeout
         try:
             self.proc.stdin.close()
         except OSError:

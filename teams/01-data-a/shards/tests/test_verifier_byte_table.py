@@ -44,12 +44,12 @@ def written(tmp_path, cfg, dic, docs=GOOD):
     return work, out
 
 
-def verified(work, out, table, dic, *, spec=None, folder=None, pin=None, env=None, monkeypatch=None):
+def verified(work, out, table, dic, *, spec=None, folder=None, pin=None, env=None, monkeypatch=None, encoder=None):
     """verify_shards.verify() in dictionary mode; env: FAKE_ENC for the encoder it starts."""
     if env:
         monkeypatch.setenv("FAKE_ENC", json.dumps(env))
     return vs.verify(out, None, None, table, None, spec=spec or spec_of(dic), final=work / "01-f2", f2_set=provenance.f2_pin(), dictionary=dic.package,
-                     encoder=dic.program, threads=2, byte_table_folder=folder or dic.byte_table, byte_table_sha256=pin or dic.pin)[0]
+                     encoder=encoder or dic.program, threads=2, encoder_timeout=60, byte_table_folder=folder or dic.byte_table, byte_table_sha256=pin or dic.pin)[0]
 
 
 def test_shards_written_on_the_dictionary_verify_clean(tmp_path, cfg, table, dic):
@@ -103,7 +103,7 @@ def test_a_wrong_pin_or_no_table_is_refused_before_a_shard_is_read(tmp_path, cfg
     work, out = written(tmp_path, cfg, dic)
     with pytest.raises(bt.ByteTableError, match="is not the pin"):
         verified(work, out, table, dic, pin="0" * 64)
-    with pytest.raises(ValueError, match="needs byte_table_folder and byte_table_sha256"):
+    with pytest.raises(ValueError, match="needs encoder, threads, encoder_timeout, byte_table_folder and byte_table_sha256"):
         vs.verify(out, None, None, table, None, spec=spec_of(dic), final=work / "01-f2", f2_set=provenance.f2_pin(), dictionary=dic.package, encoder=dic.program, threads=2)
 
 
@@ -113,9 +113,11 @@ def cli(dic, out, *extra, manifest="unused.json"):
 
 
 def test_the_command_line_has_no_default_for_the_byte_table(tmp_path, dic):
-    base = ["--dictionary", str(dic.package), "--encoder", str(dic.program), "--threads", "2"]
+    base = ["--dictionary", str(dic.package), "--encoder", str(dic.program), "--threads", "2", "--encoder-timeout", "60"]
     with pytest.raises(SystemExit, match="--dictionary needs --byte-table, --byte-table-sha256 too"):
         vs.main(cli(dic, tmp_path, *base))
+    with pytest.raises(SystemExit, match="--dictionary needs --encoder-timeout, --byte-table, --byte-table-sha256 too"):
+        vs.main(cli(dic, tmp_path, *base[:6]))
     with pytest.raises(SystemExit, match="--dictionary needs --byte-table-sha256 too"):
         vs.main(cli(dic, tmp_path, *base, "--byte-table", str(dic.byte_table)))
     with pytest.raises(SystemExit, match="belong to --dictionary"):
@@ -123,8 +125,74 @@ def test_the_command_line_has_no_default_for_the_byte_table(tmp_path, dic):
 
 
 def test_the_command_line_refuses_a_wrong_pin_without_a_traceback(tmp_path, cfg, dic):
-    wrong = ["--dictionary", str(dic.package), "--encoder", str(dic.program), "--threads", "2", "--byte-table", str(dic.byte_table),
+    wrong = ["--dictionary", str(dic.package), "--encoder", str(dic.program), "--threads", "2", "--encoder-timeout", "60", "--byte-table", str(dic.byte_table),
              "--byte-table-sha256", "0" * 64, "--forced-rows", str(len(dic.forced)), "--forced-start", str(dic.forced_start),
              "--forced-placeholders", str(dic.package / "MANIFEST.json"), "--special-start", str(dic.eos_id), "--special-end", str(dic.eos_id + 1)]
     with pytest.raises(SystemExit, match="verify_shards: .*is not the pin"):
         vs.main(cli(dic, tmp_path, *wrong, manifest=str(cfg.parent.parent / "pipeline_manifest.json")))   # a real one: verify() reads it before the dictionary
+
+
+# --- the pins ------------------------------------------------------------------------------------------------------------------------
+def another_encoder(dic, tmp_path):
+    other = tmp_path / "other_supertok_enc"
+    other.write_text(dic.program.read_text(encoding="utf-8") + "\n# another build\n", encoding="utf-8")
+    other.chmod(0o755)
+    return other
+
+
+def test_another_encoder_than_the_one_that_wrote_the_shards_is_named_in_both_manifests(tmp_path, cfg, table, dic):
+    work, out = written(tmp_path, cfg, dic)
+    found = verified(work, out, table, dic, encoder=another_encoder(dic, tmp_path))
+    assert any(re.search(r"pk-a-train-000000: encoder_sha256 \w{12}…, the encoder given has", p) for p in found), found
+    assert any(re.search(r"parts/train/pk-a/part-00000.parquet.json: encoder_sha256 \w{12}…, the one given is", p) for p in found), found
+
+
+def edit_json(path, change):
+    m = json.loads(path.read_text(encoding="utf-8"))
+    change(m)
+    path.write_text(json.dumps(m, indent=2) + "\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize("key", ["encoder_sha256", "dictionary_sha256", "tokenizer_sha256"])
+def test_a_part_manifest_that_lacks_a_pin_or_has_another_fails_like_a_wrong_one(tmp_path, cfg, table, dic, key):
+    work, out = written(tmp_path, cfg, dic)
+    path = out / "parts" / "train" / "pk-a" / "part-00000.parquet.json"
+    edit_json(path, lambda m: m.pop(key))
+    assert any(f"part-00000.parquet.json: {key} None…" in p for p in verified(work, out, table, dic)), key
+    edit_json(path, lambda m: m.update({key: "0" * 64}))
+    assert any(f"part-00000.parquet.json: {key} 000000000000…" in p for p in verified(work, out, table, dic)), key
+
+
+def test_a_shard_manifest_without_an_encoder_is_a_problem(tmp_path, cfg, table, dic):
+    work, out = written(tmp_path, cfg, dic)
+    edit_json(out / "pk-a-train-000000.json", lambda m: m.pop("encoder_sha256"))
+    assert any("pk-a-train-000000: encoder_sha256 None…, the encoder given has" in p for p in verified(work, out, table, dic)), "named"
+
+
+PINS = {"tokenizer_sha256": "a" * 64, "dictionary_sha256": "b" * 64, "encoder_sha256": "c" * 64, "byte_table_sha256": "d" * 64}
+
+
+def summary_with(**change):
+    return {"settings": {**{k: PINS[k] for k in PINS}, "vocab_size": 10, "eos_id": 3, "special_start": None, "special_end": None, "forced_rows": 0,
+                         "forced_start": None, **change}}
+
+
+def test_settings_in_dictionary_mode_are_compared_by_their_own_names(dic):
+    """tokenizer_sha256 is the p1536 file's, dictionary_sha256 the spec's (which holds the dictionary's): #1540 compared the first with the second."""
+    spec = vs.make_spec(10, 3, PINS["dictionary_sha256"])
+    assert vs.settings_problems(summary_with(), spec, PINS) == []
+    assert vs.settings_problems(summary_with(), spec) != []   # without pins (a tokenizer.json run) it is the old comparison: tokenizer_sha256 against the spec
+
+
+@pytest.mark.parametrize("key", list(PINS))
+def test_a_recorded_pin_that_differs_is_named_and_a_missing_one_is_a_problem(key):
+    spec = vs.make_spec(10, 3, PINS["dictionary_sha256"])
+    found = vs.settings_problems(summary_with(**{key: "0" * 64}), spec, PINS)
+    assert len(found) == 1 and key in found[0]
+    gone = summary_with()
+    del gone["settings"][key]
+    assert vs.settings_problems(gone, spec, PINS) == [f"the summary records no {key}: a dictionary run pins it"]
+
+
+def test_a_summary_without_settings_has_nothing_to_compare():
+    assert vs.settings_problems({}, vs.make_spec(10, 3, PINS["dictionary_sha256"]), PINS) == []

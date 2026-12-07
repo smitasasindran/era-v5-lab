@@ -19,6 +19,7 @@ FAKE_ENC (a JSON object in the environment) makes it misbehave, for the tests of
   {"nfc": N}          report n_bytes_nfc N bytes too many
   {"big": "text"}     for a document that holds `text`: its first id is outside the dictionary (V + 5)
   {"hang_at_end": true}  do not exit when the input ends (a worker that will not stop)
+  {"hang_on": "text"}  never answer a batch that holds `text` (a worker that hangs in the middle of a run)
   {"exit_at_end": N}  answer every batch, then exit N instead of 0 at the end of the input
   {"noise": N}        write N bytes to stderr after every batch (a pipe nobody reads fills, and the worker stops)
 """
@@ -28,6 +29,7 @@ import pickle
 import re
 import struct
 import sys
+import time
 import unicodedata
 from pathlib import Path
 
@@ -63,6 +65,8 @@ def encode(text):
 
 
 def reply(batch):
+    if "hang_on" in mode and any(mode["hang_on"] in json.loads(line)[field] for line in batch):
+        time.sleep(3600)
     if "die" in mode:
         sys.exit(mode["die"])
     docs = []

@@ -5,7 +5,7 @@ uint32 arrays with the EOS already appended. No parquet round trip, no temp file
 file is hashed at start-up and a worker that sees a different dictionary refuses to run.
 
     d = Dictionary("/path/to/dict_v5p_top1m")             # verifies every file against MANIFEST.json (about 3 s)
-    with UnitTokenizer(d, threads=16) as tk:
+    with UnitTokenizer(d, threads=16, binary="/path/to/supertok_enc", timeout=600) as tk:
         for doc in tk.encode_batch(texts):                # doc.ids (uint32, ends with EOS), doc.n_bytes_nfc, doc.n_bytes_raw
             ...
         ok = tk.roundtrip_ok(doc.ids[:-1], text)           # the rows' bytes equal the NFC text (replaces tokenizers.decode)
@@ -120,23 +120,23 @@ class EncoderError(RuntimeError):
     """The encoder process could not be started, stopped or understood (the shared worker's error, a RuntimeError as before)."""
 
 
-STOP_TIMEOUT = 60   # seconds to wait for the encoder to stop at close(); one more value that should be the caller's (G1 review of #1540)
-
-
 class UnitTokenizer:
     """KE2's tokenize stage on the shared serve worker (supertok_serve.ServeWorker): one subprocess and protocol implementation for every caller.
-    What this class adds is the dictionary's: the command from the dictionary, the golden-ID conformance test, Doc, decode and roundtrip_ok."""
+    What this class adds is the dictionary's: the command from the dictionary, the golden-ID conformance test, Doc, decode and roundtrip_ok.
+    threads, binary and timeout are the caller's, with no default (TSAI, 6 Dec: no stage value has a default; G1's review of #1540): the encoder is
+    the file given, not $SUPERTOK_ENC or the PATH, and timeout is the seconds a batch (sent, encoded, read back) and the encoder's stop may take
+    before it is killed (a hung encoder must not hold a run for ever). max_batch_bytes bounds the memory of one batch; its default is KE2's."""
 
-    def __init__(self, dictionary: Dictionary, threads: int = 8, binary: str | os.PathLike | None = None, eos: bool = True, log_path: str | None = None,
+    def __init__(self, dictionary: Dictionary, *, threads: int, binary: str | os.PathLike, timeout: float, eos: bool = True, log_path: str | None = None,
                  max_batch_bytes: int = 64 << 20, selfcheck: bool = True, rt_check: bool = False):
         self.d = dictionary
         self.rt_check = rt_check   # encoder v2: the Rust process checks the decode round trip itself (needs the v2 binary); roundtrip_ok(..., doc=) then uses its answer
-        self.binary = str(binary or os.environ.get("SUPERTOK_ENC") or "supertok_enc")
-        self.threads, self.eos, self.max_batch_bytes = threads, eos, max_batch_bytes
+        self.binary = str(binary)
+        self.threads, self.timeout, self.eos, self.max_batch_bytes = threads, timeout, eos, max_batch_bytes
         log = log_path or os.path.join(tempfile.gettempdir(), f"supertok_serve_{os.getpid()}.log")
         command = [self.binary, "serve", "unit", str(dictionary.tokenizer_path), str(dictionary.tables), str(threads), str(dictionary.eos_id if eos else -1), "text"]
         self._w = ServeWorker(command + (["check"] if rt_check else []), field="text", eos_id=dictionary.eos_id if eos else None, check=rt_check,
-                              error=EncoderError, vocab_size=dictionary.vocab_size, max_batch_bytes=max_batch_bytes, log_path=log)
+                              error=EncoderError, vocab_size=dictionary.vocab_size, max_batch_bytes=max_batch_bytes, log_path=log, timeout=timeout)
         self.p, self._log = self._w.proc, self._w._err
         if selfcheck:
             self.selfcheck()
@@ -162,10 +162,14 @@ class UnitTokenizer:
         if exc[0] is None:
             self.close()
         else:   # an error is already on its way: stop the encoder, do not hide it with another
-            self._w.abort()
+            self.abort()
+
+    def abort(self):
+        """Kill the encoder now, without waiting for it or looking at its exit status (a run that is already failing)."""
+        self._w.abort()
 
     def close(self):
-        self._w.close(timeout=STOP_TIMEOUT)
+        self._w.close()   # the worker's own timeout
 
     def encode_batch(self, texts: list[str]) -> list[Doc]:
         """Documents in, Docs out, same order. Large inputs are cut into batches of at most max_batch_bytes of text (a document is never split)."""

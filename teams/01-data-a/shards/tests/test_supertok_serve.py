@@ -47,7 +47,7 @@ def test_with_check_and_an_eos_it_gives_what_the_unit_tokenizer_gives(dic, tmp_p
     program = si.executable_encoder(tmp_path)
     with worker(dic) as w:
         got = w.encode_batch(TEXTS)
-    with ts.UnitTokenizer(ts.Dictionary(dic.package), threads=2, binary=program, rt_check=True) as tk:
+    with ts.UnitTokenizer(ts.Dictionary(dic.package), threads=2, binary=program, timeout=60, rt_check=True) as tk:
         want = tk.encode_batch(TEXTS)
     assert [(e.ids.tolist(), e.n_bytes_nfc, e.n_bytes_raw, e.round_trip) for e in got] == \
            [(d.ids.tolist(), d.n_bytes_nfc, d.n_bytes_raw, d.rt_ok) for d in want]
@@ -123,7 +123,7 @@ def test_the_binarys_sha256_is_there_only_when_the_binary_is_given(dic):
 
 @PROGRAM
 def test_the_unit_tokenizer_runs_on_the_shared_worker(dic, tmp_path):
-    with ts.UnitTokenizer(ts.Dictionary(dic.package), threads=2, binary=si.executable_encoder(tmp_path)) as tk:
+    with ts.UnitTokenizer(ts.Dictionary(dic.package), threads=2, binary=si.executable_encoder(tmp_path), timeout=60) as tk:
         assert isinstance(tk._w, ss.ServeWorker) and tk._w.error is ts.EncoderError and issubclass(ts.EncoderError, RuntimeError)
         assert tk.p is tk._w.proc
 
@@ -202,3 +202,44 @@ def test_a_failing_run_stops_the_worker_without_waiting_for_it(dic, monkeypatch)
             proc = w.proc
             raise KeyError("the run failed")
     assert proc.poll() is not None  # it hangs when its input ends: only abort() ends it quickly
+
+
+# --- the timeout ------------------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("timeout", [0, -1, True, "5", float("nan")])
+def test_the_timeout_is_a_number_of_seconds_above_0(dic, timeout):
+    with pytest.raises(ss.ServeError, match="timeout .* is not a number of seconds above 0"):
+        worker(dic, timeout=timeout)
+
+
+def test_a_batch_that_is_not_answered_in_time_kills_the_worker_and_says_so(dic, monkeypatch):
+    monkeypatch.setenv("FAKE_ENC", json.dumps({"hang_on": "HANG"}))
+    with worker(dic, timeout=1) as w:
+        assert len(w.encode_batch([" w1"])) == 1   # a timer that did not fire changes nothing
+        with pytest.raises(ss.ServeError, match="no complete reply within 1 s while its reply was read; it was killed"):
+            w.encode_batch([" w2 HANG"])
+        assert w.proc.poll() is not None
+        w.abort()
+
+
+def test_a_worker_that_answers_every_batch_in_time_is_not_killed_by_an_earlier_timer(dic):
+    """Each batch has a timer of its own, cancelled when the batch is complete: many batches over the timeout's total length are fine."""
+    import time
+    with worker(dic, timeout=1.5) as w:
+        for _ in range(5):
+            w.encode_batch([" w1"])
+            time.sleep(0.4)
+        assert w.proc.poll() is None
+
+
+def test_the_stop_after_the_last_batch_uses_the_workers_timeout(dic, monkeypatch):
+    monkeypatch.setenv("FAKE_ENC", json.dumps({"hang_at_end": True}))
+    w = worker(dic, timeout=1)
+    w.encode_batch([" w1"])
+    with pytest.raises(ss.ServeError, match="did not stop within 1 s"):
+        w.close()
+    assert w.proc.poll() is not None
+
+
+def test_without_a_timeout_nothing_is_bounded(dic):
+    with worker(dic) as w:
+        assert w.timeout is None and w.encode_batch([" w1"])

@@ -46,6 +46,7 @@ def program(tmp_path):
 
 def tokenizer(dic, program, **kw):
     kw.setdefault("threads", 2)
+    kw.setdefault("timeout", 60)
     return ts.UnitTokenizer(ts.Dictionary(dic.package), binary=program, **kw)
 
 
@@ -128,7 +129,7 @@ def test_a_wrong_golden_hash_is_refused_and_the_worker_is_stopped(dic, program, 
     real = ts.ServeWorker
     monkeypatch.setattr(ts, "ServeWorker", lambda *a, **k: seen.append(real(*a, **k)) or seen[-1])
     with pytest.raises(ts.DictionaryError, match="not a conformant encoder for this dictionary"):
-        ts.UnitTokenizer(ts.Dictionary(dic.package, verify=False), threads=2, binary=program)
+        ts.UnitTokenizer(ts.Dictionary(dic.package, verify=False), threads=2, binary=program, timeout=60)
     assert seen[0].proc.poll() is not None
 
 
@@ -136,7 +137,7 @@ def test_a_dictionary_without_golden_files_skips_the_check(dic, program, tmp_pat
     for f in (dic.package / "golden").iterdir():
         f.unlink()
     log = tmp_path / "serve.log"
-    with ts.UnitTokenizer(ts.Dictionary(dic.package, verify=False), threads=2, binary=program, log_path=str(log)):
+    with ts.UnitTokenizer(ts.Dictionary(dic.package, verify=False), threads=2, binary=program, timeout=60, log_path=str(log)):
         pass
     assert log.read_text(encoding="utf-8").strip() == ""  # nothing was sent
 
@@ -149,17 +150,19 @@ def test_selfcheck_false_does_not_send_the_golden_texts(dic, program, tmp_path):
 
 
 # --- starting and stopping -------------------------------------------------------------------------------------------------------
-def test_the_binary_comes_from_the_environment_when_it_is_not_given(dic, program, monkeypatch):
-    """KE2's behaviour, kept as it was in this commit (a default that the 6 Dec ruling will remove)."""
+def test_threads_the_encoder_and_the_timeout_are_required_and_the_environment_is_not_read(dic, program, monkeypatch):
+    """KE2's tokenizer fell back to threads=8 and to $SUPERTOK_ENC or the PATH; the 6 Dec ruling (no default for a stage value) removes both."""
     monkeypatch.setenv("SUPERTOK_ENC", str(program))
-    with ts.UnitTokenizer(ts.Dictionary(dic.package), threads=1) as tk:
-        assert tk.binary == str(program) and tk.encode_batch([" w1"])
+    for given in ({"binary": program, "timeout": 60}, {"threads": 1, "timeout": 60}, {"threads": 1, "binary": program}):
+        with pytest.raises(TypeError, match="required keyword-only argument"):
+            ts.UnitTokenizer(ts.Dictionary(dic.package), **given)
+    with tokenizer(dic, program, threads=1) as tk:
+        assert tk.binary == str(program) and tk.timeout == 60
 
 
-def test_closing_a_worker_that_will_not_stop_is_bounded_by_the_stop_timeout(dic, program, monkeypatch):
+def test_closing_a_worker_that_will_not_stop_is_bounded_by_the_timeout(dic, program, monkeypatch):
     monkeypatch.setenv("FAKE_ENC", json.dumps({"hang_at_end": True}))
-    monkeypatch.setattr(ts, "STOP_TIMEOUT", 1)
-    tk = tokenizer(dic, program, selfcheck=False)
+    tk = tokenizer(dic, program, selfcheck=False, timeout=1)
     tk.encode_batch([" w1"])
     with pytest.raises(RuntimeError, match="did not stop within 1 s"):
         tk.close()
@@ -168,9 +171,8 @@ def test_closing_a_worker_that_will_not_stop_is_bounded_by_the_stop_timeout(dic,
 
 def test_an_error_inside_the_with_block_stops_the_worker_at_once(dic, program, monkeypatch):
     monkeypatch.setenv("FAKE_ENC", json.dumps({"hang_at_end": True}))
-    monkeypatch.setattr(ts, "STOP_TIMEOUT", 1)  # a close() here would wait this long and raise another error
     with pytest.raises(KeyError):
-        with tokenizer(dic, program, selfcheck=False) as tk:
+        with tokenizer(dic, program, selfcheck=False, timeout=30) as tk:   # a close() here would wait up to this long and raise another error
             proc = tk.p
             raise KeyError("the run failed")
     assert proc.poll() is not None
@@ -182,3 +184,13 @@ def test_a_worker_that_exits_non_zero_at_the_end_is_an_error_not_silent(dic, pro
     with pytest.raises(RuntimeError, match="exit 3"):
         with tokenizer(dic, program, selfcheck=False) as tk:
             tk.encode_batch([" w1"])
+
+
+def test_a_batch_the_encoder_never_answers_is_an_error_within_the_timeout_and_the_encoder_is_killed(dic, program, monkeypatch):
+    monkeypatch.setenv("FAKE_ENC", json.dumps({"hang_on": "HANG"}))
+    with tokenizer(dic, program, selfcheck=False, timeout=1) as tk:
+        assert tk.encode_batch([" w1"])   # a batch that is answered is not harmed by the timer
+        with pytest.raises(RuntimeError, match="no complete reply within 1 s .*killed"):
+            tk.encode_batch([" w1 HANG"])
+        assert tk.p.poll() is not None
+        tk.abort()
